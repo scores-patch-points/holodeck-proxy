@@ -1,0 +1,8 @@
+name = "holodeck-proxy"
+main = "src/worker.js"
+compatibility_date = "2024-11-01"
+
+# No bindings, no KV, no analytics — just the fetch proxy.
+
+[observability]
+enabled = false
