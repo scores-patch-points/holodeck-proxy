@@ -18,7 +18,7 @@
 // captions come from the unofficial player API yt-dlp uses. Either can break without notice.
 
 import {
-  braveHasResults, ddgSaysNoResults, parseBingNews, parseBrave, parseDdg, parseTimedText, parseYtPlayer, parseYtSearch, parseYtWatch, pickTrack, ytIdOf,
+  braveHasResults, ddgSaysNoResults, hostOf, parseBingNews, parseBrave, parseDdg, parseTimedText, parseYtPlayer, parseYtSearch, parseYtWatch, pickTrack, textOf, ytIdOf,
 } from './parse.js';
 import { tuning } from './tuning.js';
 
@@ -153,13 +153,45 @@ async function askOnce(engine, q, region) {
   };
 }
 
+// The reliable path: Brave's own Search API, used when a BRAVE_API_KEY secret is set on the Worker
+// (`wrangler secret put BRAVE_API_KEY`). The keyless engines below are read through a Google Translate
+// proxy and measured at ~45% success on everyday queries (2026-10-05, 9 of 20), so with a key the API is
+// asked first and the keyless engines stay as the fallback. The key is sent only to Brave, only in the
+// X-Subscription-Token header, and is never placed in a response, an error or a log line.
+const BRAVE_API = 'https://api.search.brave.com/res/v1/web/search';
+async function askBraveApi(q, key, region) {
+  const country = (region || 'us-en').split('-')[0].toUpperCase();
+  const url = BRAVE_API + '?' + new URLSearchParams({ q, count: '20', country: /^[A-Z]{2}$/.test(country) ? country : 'US', extra_snippets: 'true' });
+  let r;
+  try { r = await fetchText(url, { headers: { 'X-Subscription-Token': key, Accept: 'application/json', 'Accept-Encoding': 'gzip' } }, 12000); }
+  catch (e) { return { why: 'Brave Search API ' + (e && e.name === 'AbortError' ? 'timed out' : 'could not be reached') }; }
+  if (!r.ok) return { why: 'Brave Search API answered ' + r.status };
+  let j; try { j = JSON.parse(r.text); } catch { return { why: 'Brave Search API did not return JSON' }; }
+  const rows = Array.isArray(j && j.web && j.web.results) ? j.web.results : [];
+  const results = rows.filter((x) => x && /^https?:\/\//i.test(x.url || '') && x.title).map((x) => ({
+    title: textOf(x.title),
+    url: x.url,
+    // the main excerpt plus the first extra one: more of the page's own words per result, same source
+    snippet: [x.description, ...(Array.isArray(x.extra_snippets) ? x.extra_snippets.slice(0, 1) : [])].filter(Boolean).map(textOf).join(' ').slice(0, 500),
+    source: (x.meta_url && x.meta_url.hostname ? String(x.meta_url.hostname) : hostOf(x.url)).replace(/^www\./, ''),
+  }));
+  return { results };
+}
+
 const SCOPES = {
   web: {
     engine: 'DuckDuckGo or Brave Search',
     // DuckDuckGo first (what was asked for), Brave as the fallback, attempts interleaved
     // (ddg, brave, ddg, brave) so each retry is a different chance rather than the same engine again.
-    async run(q, region, params) {
+    async run(q, region, params, env) {
       const want = params.get('engine');
+      const key = env && typeof env.BRAVE_API_KEY === 'string' ? env.BRAVE_API_KEY.trim() : '';
+      let apiWhy = null;
+      if (key && want !== 'ddg' && want !== 'brave') {
+        const got = await askBraveApi(q, key, region);
+        if (got.results && got.results.length) return { engine: 'Brave Search API', results: got.results };
+        apiWhy = got.why || 'Brave Search API returned no results';
+      }
       const order = want === 'ddg' || want === 'brave' ? [want] : ['ddg', 'brave'];
       const why = new Map(), dead = new Set();
       let attempts = 0;
@@ -173,7 +205,7 @@ const SCOPES = {
           if (got.dead) dead.add(id);
         }
       }
-      throw new Error([...why.values()].join('; '));
+      throw new Error([...(apiWhy ? [apiWhy] : []), ...why.values()].join('; '));
     },
   },
   news: {
@@ -198,7 +230,7 @@ const SCOPES = {
   },
 };
 
-async function search(params) {
+async function search(params, env) {
   const scope = params.get('scope') || 'web';
   const s = SCOPES[scope];
   if (!s) return fail(400, 'Unknown scope', { scopes: Object.keys(SCOPES) });
@@ -206,7 +238,7 @@ async function search(params) {
   if (!q) return fail(400, 'Missing ?q=');
   const kl = /^(?:[a-z]{2}-[a-z]{2}|wt-wt)$/.test(params.get('kl') || '') ? params.get('kl') : 'us-en';
   try {
-    const out = await s.run(q, kl, params);
+    const out = await s.run(q, kl, params, env);
     const results = Array.isArray(out) ? out : out.results;
     return json({ scope, q, engine: Array.isArray(out) ? s.engine : out.engine, count: results.length, results });
   } catch (e) {
@@ -300,13 +332,13 @@ async function yt(params) {
 
 // ── router ────────────────────────────────────────────────────────────────────
 export default {
-  async fetch(request) {
+  async fetch(request, env) {
     if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
     if (request.method !== 'GET' && request.method !== 'HEAD') {
       return new Response('Method not allowed', { status: 405, headers: CORS });
     }
     const { pathname, searchParams } = new URL(request.url);
-    if (pathname === '/search') return search(searchParams);
+    if (pathname === '/search') return search(searchParams, env);
     if (pathname === '/yt') return yt(searchParams);
     if (pathname === '/raw' || searchParams.has('url')) return raw(request, searchParams);
     if (pathname === '/') {
@@ -315,7 +347,7 @@ export default {
         note: 'Stores nothing and writes no logs.',
         endpoints: {
           '/raw?url=': 'Fetch an http(s) page and return it with CORS headers',
-          '/search?scope=web|news|youtube&q=': 'DuckDuckGo, Bing News or YouTube results as JSON',
+          '/search?scope=web|news|youtube&q=': 'Web (Brave Search API when a BRAVE_API_KEY secret is set, else DuckDuckGo/Brave via a translate proxy), Bing News or YouTube results as JSON',
           '/yt?v=<id or url>&lang=en': 'A YouTube video’s title, description and caption transcript as JSON',
         },
       });
