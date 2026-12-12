@@ -115,6 +115,11 @@ async function raw(request, params) {
       respHeaders.set(k, v);
     }
   }
+  // provenance, so a sidecar can plate the bytes honestly; computed in-flight, still nothing stored here
+  respHeaders.set('x-final-url', upstream.url);
+  respHeaders.set('x-fetched-at', new Date().toISOString());
+  if (upstream.redirected) respHeaders.set('x-redirected', 'true');
+  respHeaders.set('access-control-expose-headers', 'x-final-url, x-fetched-at, x-redirected');
   return new Response(upstream.body, { status: upstream.status, headers: respHeaders });
 }
 
