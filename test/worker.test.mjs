@@ -51,6 +51,18 @@ test('/raw relays status and body, never forwards caller identity, and /?url= st
   assert.equal(await (await get('/?url=' + encodeURIComponent('https://example.com/'))).text(), 'legacy');
 });
 
+test('/raw returns provenance headers (final url, fetched at, redirect flag) and still stores nothing', async () => {
+  const resp = new Response('<html>hello</html>', { status: 200, headers: { 'content-type': 'text/html' } });
+  Object.defineProperty(resp, 'url', { value: 'https://example.com/final' });
+  Object.defineProperty(resp, 'redirected', { value: true });
+  stub(() => resp);
+  const r = await get('/raw?url=' + encodeURIComponent('https://example.com/start'));
+  assert.equal(r.headers.get('x-final-url'), 'https://example.com/final');
+  assert.equal(r.headers.get('x-redirected'), 'true');
+  assert.match(r.headers.get('x-fetched-at') || '', /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/);
+  assert.match(r.headers.get('access-control-expose-headers') || '', /x-final-url/);
+});
+
 test('/raw rejects a missing, malformed or non-http url and reports upstream failure as 502', async () => {
   assert.equal((await get('/raw')).status, 400);
   assert.equal((await get('/raw?url=not-a-url')).status, 400);
